@@ -1,13 +1,17 @@
 # Vulkan GPU FP16 Test
 
-Two small programs plus one compute shader:
+Small standalone programs plus compute shaders:
 
 | File | What it does |
 |---|---|
 | `gpu_detect.cpp` | Lists every Vulkan device the driver exposes: name, vendor, type, API version, memory heaps |
 | `fp16.comp` | GLSL compute shader: 8 independent `float16_t` FMA chains per thread (baseline) |
-| `fp16_packed.comp` | Optimized shader: packed `f16vec2` FMAs, 32 accumulators, unrolled. See `rx6600xtOPT.md` |
+| `fp16_packed.comp` | Optimized shader: packed `f16vec2` FMAs, 32 accumulators, inline-constant operands |
 | `fp16_benchmark.cpp` | Builds a compute pipeline, runs a shader, times it on the GPU, prints TFLOPS |
+| `tune.py` | Generates shader variants and sweeps accumulator/unroll/local-size combinations |
+| `rx6600xtOPT.md` | Optimization notes and measurements for the RX 6600 XT (Navi 23) |
+| `v620opt.md` | Optimization notes and measurements for the Radeon Pro V620 (Navi 21) |
+| `mi25opt.md` | Optimization notes and measurements for the Vega 10 / MI25-class card |
 
 There is no build system on purpose. Every step is a command you run yourself, so
 when something fails you know exactly which step failed and what to look up.
@@ -86,6 +90,7 @@ errors. Install now and use them if anything behaves strangely later.
 ```bash
 # Debian/Ubuntu
 sudo apt install -y vulkan-validationlayers
+```
 
 ---
 
@@ -128,7 +133,8 @@ step must be done first and its output must sit next to the program you run.
 glslc fp16.comp -o fp16.comp.spv
 ```
 
-For the optimized shader (see `rx6600xtOPT.md`), compile it as well:
+For the optimized shader (see `rx6600xtOPT.md`, `v620opt.md`, and `mi25opt.md`
+for what it does on each card), compile it as well:
 
 ```bash
 glslc fp16_packed.comp -o fp16_packed.comp.spv
@@ -254,33 +260,49 @@ FP16 arithmetic: Supported
 
 ========== FP16 BENCHMARK ==========
 GPU: AMD Radeon RX 6600 XT (RADV NAVI23)
+Shader: fp16.comp.spv
+Local size: 256
+Workgroups: 4096
+FMAs/iter/thread: 8
 Invocations: 1048576
 Iterations: 4096
-Elapsed GPU time: 14.154 ms
+Elapsed GPU time: 19.805 ms (best of 1)
 Total operations: 68719476736
-FP16 performance: 4.855 TFLOPS
+FP16 performance: 3.470 TFLOPS
 ====================================
 ```
 
+That is a **cold** number: the first dispatch starts while the GPU is still at
+its idle clock and ramps up during the run. To measure the sustained peak, use
+the `repeats` argument (see below); the card is typically 2–3x faster once the
+clock has boosted.
+
 ### Optional arguments
 
-`fp16_benchmark` accepts four positional arguments, all optional:
+`fp16_benchmark` accepts seven positional arguments, all optional:
 
 ```
 ./fp16_benchmark [gpuIndex] [shader.spv] [fmasPerIteration] [localSize]
+                 [workgroupCount] [iterations] [repeats]
 ```
 
-Defaults are `3`, `fp16.comp.spv`, `8`, `256`, which match the baseline shader.
-To run the optimized packed shader:
+Defaults are `3`, `fp16.comp.spv`, `8`, `256`, `4096`, `4096`, `1`, which match
+the baseline shader. To run the optimized packed shader and measure its
+sustained rate:
 
 ```bash
-./fp16_benchmark 0 fp16_packed.comp.spv 64 512
+./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6
 ```
 
 `fmasPerIteration` must match what the shader does, otherwise the reported
 TFLOPS is wrong: 8 for `fp16.comp` (8 scalar FMAs), 64 for `fp16_packed.comp`
 (32 `f16vec2` × 2 lanes). `localSize` must match `local_size_x` in the shader
-(256 and 512 respectively).
+(256 for both).
+
+`repeats` submits that many dispatches back-to-back with a timestamp pair
+around each one. The first one warms the clock; the program prints every run
+and reports the best, median and mean. `Best` is the right number for "what
+can this GPU do"; `median` is the right number for "what does it sustain".
 
 **The argument is required in practice.** The source defaults to GPU index `3`,
 which does not exist on most machines. If you run `./fp16_benchmark` with no
@@ -291,6 +313,50 @@ Always pass the index explicitly.
 `fp16.comp.spv` by relative path. Running it from elsewhere gives
 `Could not open fp16.comp.spv` even though Step 3 succeeded.
 
+### Measured results on this machine
+
+Five real GPUs, same 550 GFLOP packed workload (`localSize 256`, `64` FMAs per
+thread per iteration, 6 repeats). "Clock" is the sustained clock sampled during
+the run; "peak at clock" is `shader units × 2 FLOP × 2 (packed) × clock`.
+
+| GPU | CUs / shaders | Baseline | Packed | Clock | Peak at clock | Notes |
+|---|---|---|---|---|---|---|
+| RX 6600 XT (GPU 0) | 32 / 2048 | 7.79 | **21.87** | 2670 MHz | 21.87 | `rx6600xtOPT.md` |
+| RX 6600 XT (GPU 1) | 32 / 2048 | 7.66 | **21.50** | 2623 MHz | 21.49 | `rx6600xtOPT.md` |
+| RX 6600 XT (GPU 4) | 32 / 2048 | 7.73 | **21.70** | 2645 MHz | 21.67 | `rx6600xtOPT.md` |
+| Radeon Pro V620 (GPU 3) | 72 / 4608 | 15.76 | **44.45** | ~2412 MHz | 44.46 | `v620opt.md` |
+| Vega 10, 56 CU (GPU 2) | 56 / 3584 | 7.48 | **20.46** | ~1428 MHz | 20.47 | `mi25opt.md` |
+
+The three RX 6600 XT cards are the same model but run at slightly different
+sustained clocks, so they land at 21.5–21.9 TFLOPS. All five cards are at the
+ALU limit for their actual clock; the remaining gap to the datasheet peak is
+clock (DPM settles below the maximum table entry), not shader code. Each card
+has its own notes file with its clocks, power cap, tuning sweep and ceiling
+explanation: `rx6600xtOPT.md`, `v620opt.md`, `mi25opt.md`.
+
+To force the highest DPM state (requires root) and re-measure:
+
+```bash
+echo high | sudo tee /sys/class/drm/card*/device/power_dpm_force_performance_level
+# ... rerun the benchmark ...
+echo auto | sudo tee /sys/class/drm/card*/device/power_dpm_force_performance_level
+```
+
+### Tuning
+
+`tune.py` generates shader variants, compiles them into a temp directory, and
+sweeps them with the same warm-up protocol:
+
+```bash
+python3 tune.py 0                       # default grid on GPU 0
+python3 tune.py 3 --grid 32:8:256,48:16:256,64:8:256
+python3 tune.py 0 --constants two       # old 0.999/0.001 operands
+```
+
+Grid entries are `ACC:UNROLL:LOCAL`. ACC is the number of `f16vec2`
+accumulators, so the benchmark's `fmasPerIteration` is `2*ACC`. The script
+never modifies `fp16_packed.comp`.
+
 Sanity checks on the number:
 - Software renderer (llvmpipe): roughly `0.01–0.1 TFLOPS`.
 - Real discrete GPU: several TFLOPS. A 2–3 order-of-magnitude gap from the CPU
@@ -298,6 +364,9 @@ Sanity checks on the number:
 - This shader uses scalar `float16_t`, not packed `f16vec2`, so on many GPUs it
   runs at the same rate as FP32. It measures half-precision *instruction*
   throughput, not the 2× packed rate some datasheets quote.
+- A cold single run is much slower than the sustained rate. On the RX 6600 XT
+  above, `./fp16_benchmark 0` reports ~3.5 TFLOPS, while the same shader with
+  `repeats = 6` reports ~7.8 TFLOPS. Always compare numbers taken the same way.
 
 ---
 
@@ -399,6 +468,10 @@ g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
 
 # 4. list devices, then benchmark the one you want
 ./gpu_detect
-./fp16_benchmark 0 fp16.comp.spv 8 256          # baseline (~5 TFLOPS)
-./fp16_benchmark 0 fp16_packed.comp.spv 64 512  # optimized (~19 TFLOPS)
+./fp16_benchmark 0 fp16.comp.spv 8 256 4096 4096 6          # baseline (~7.8 TFLOPS)
+./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6  # optimized (~21.9 TFLOPS)
 ```
+
+The trailing `6` is `repeats`: back-to-back dispatches with the best one
+reported. Without it a single cold dispatch under-reports by 2–3x on a GPU that
+idles at a low clock.

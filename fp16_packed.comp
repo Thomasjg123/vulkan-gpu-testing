@@ -5,17 +5,24 @@
 // f16vec2, so the compiler emits packed half2 FMAs (v_pk_fma_f16 on AMD),
 // doing two FP16 FMAs per instruction and reaching the 2:1 FP16 rate.
 //
-// Tuning that mattered on an RX 6600 XT (Navi 23):
+// Tuning that mattered (RX 6600 XT / Navi 23, Radeon Pro V620 / Navi 21,
+// Vega 10):
 //   - 32 independent f16vec2 accumulators = 64 in-flight FMAs, enough ILP
 //     to hide FMA latency without exhausting registers.
 //   - unroll 8: amortizes the loop counter/compare/branch overhead.
-//   - local_size_x = 512: best occupancy on this GPU.
+//   - local_size_x = 256: marginally best occupancy on these GPUs.
+//   - multiplier == addition == 0.5. The AMD compiler then encodes both
+//     operands as *inline constants* instead of loading two VGPRs, so each
+//     v_pk_fma_f16 reads only its accumulator. That removes two register
+//     reads per FMA: ~1.5% faster on Navi, ~11% on the Vega 10. Any value
+//     works as long as multiplier != 1.0 (or the FMA folds into an add);
+//     0.5 keeps the accumulator finite (it converges to 1.0).
 //   - 64 FP16 FMAs per thread per iteration (32 f16vec2).
 
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-layout(local_size_x = 512) in;
+layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) buffer Results {
 	float result[];
@@ -63,8 +70,10 @@ void main()
 	f16vec2 acc30 = f16vec2(0.248, 0.528);
 	f16vec2 acc31 = f16vec2(0.285, 0.569);
 
-	f16vec2 multiplier = f16vec2(0.999);
-	f16vec2 addition = f16vec2(0.001);
+	// Same value for both operands: emitted as inline constants (0.5, 0.5),
+	// so the FMA has no constant-register reads. Result converges to 2*32=64.
+	f16vec2 multiplier = f16vec2(0.5);
+	f16vec2 addition = f16vec2(0.5);
 
 	for (uint iter = 0; iter < params.iterations; iter += 8)
 	{

@@ -87,10 +87,16 @@ int main(int argc, char** argv)
     {
         // Usage:
         //   ./fp16_benchmark [gpuIndex] [shader.spv] [fmasPerIteration] [localSize]
+        //                    [workgroupCount] [iterations] [repeats]
         //
         // Defaults are GPU #3, fp16.comp.spv, 8 FMAs, 256 threads, which match
         // the baseline fp16.comp. For the packed shader use:
-        //   ./fp16_benchmark 0 fp16_packed.comp.spv 64 512
+        //   ./fp16_benchmark 0 fp16_packed.comp.spv 64 256
+        //
+        // repeats > 1 runs several back-to-back dispatches and reports the best
+        // one. The first dispatch wakes the GPU from its idle clock, so a
+        // single run under-reports the card's sustained peak; use e.g.
+        //   ./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6
         uint32_t gpuIndex = 3;
 
         if (argc > 1)
@@ -105,6 +111,20 @@ int main(int argc, char** argv)
         uint32_t localSize =
             argc > 4 ? static_cast<uint32_t>(std::stoi(argv[4]))
                      : DEFAULT_LOCAL_SIZE;
+
+        uint32_t workgroupCount =
+            argc > 5 ? static_cast<uint32_t>(std::stoul(argv[5]))
+                     : WORKGROUP_COUNT;
+
+        uint32_t iterations =
+            argc > 6 ? static_cast<uint32_t>(std::stoul(argv[6]))
+                     : ITERATIONS;
+
+        uint32_t repeats =
+            argc > 7 ? static_cast<uint32_t>(std::stoul(argv[7])) : 1;
+
+        if (workgroupCount == 0 || iterations == 0 || repeats == 0)
+            throw std::runtime_error("workgroupCount, iterations and repeats must be > 0");
 
         // Create Vulkan instance.
         VkApplicationInfo appInfo{};
@@ -215,7 +235,7 @@ int main(int argc, char** argv)
 
         // Allocate result buffer.
         const uint32_t invocationCount =
-            localSize * WORKGROUP_COUNT;
+            localSize * workgroupCount;
 
         const VkDeviceSize bufferSize =
             static_cast<VkDeviceSize>(invocationCount) * sizeof(float);
@@ -355,11 +375,11 @@ int main(int argc, char** argv)
 
         vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
 
-        // Timestamp query pool.
+        // Timestamp query pool: two timestamps per timed dispatch.
         VkQueryPoolCreateInfo queryInfo{};
         queryInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        queryInfo.queryCount = 2;
+        queryInfo.queryCount = 2 * repeats;
 
         check(vkCreateQueryPool(device, &queryInfo, nullptr, &queryPool),
               "vkCreateQueryPool");
@@ -392,11 +412,7 @@ int main(int argc, char** argv)
         check(vkBeginCommandBuffer(commandBuffer, &beginInfo),
               "vkBeginCommandBuffer");
 
-        vkCmdResetQueryPool(commandBuffer, queryPool, 0, 2);
-
-        vkCmdWriteTimestamp(
-            commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            queryPool, 0);
+        vkCmdResetQueryPool(commandBuffer, queryPool, 0, 2 * repeats);
 
         vkCmdBindPipeline(
             commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -407,14 +423,27 @@ int main(int argc, char** argv)
 
         vkCmdPushConstants(
             commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-            0, sizeof(ITERATIONS), &ITERATIONS);
+            0, sizeof(iterations), &iterations);
 
-        vkCmdDispatch(
-            commandBuffer, WORKGROUP_COUNT, 1, 1);
+        // Back-to-back dispatches. The first one runs while the GPU is still
+        // ramping up from its idle clock; later ones show the sustained rate.
+        for (uint32_t run = 0; run < repeats; run++)
+        {
+            // BOTTOM_OF_PIPE for the start marker too: it is only written
+            // once all prior commands have finished, so each pair brackets
+            // exactly one dispatch (TOP_OF_PIPE markers would all land at the
+            // front of the queue and measure cumulative time).
+            vkCmdWriteTimestamp(
+                commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                queryPool, 2 * run);
 
-        vkCmdWriteTimestamp(
-            commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            queryPool, 1);
+            vkCmdDispatch(
+                commandBuffer, workgroupCount, 1, 1);
+
+            vkCmdWriteTimestamp(
+                commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                queryPool, 2 * run + 1);
+        }
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
 
@@ -436,47 +465,93 @@ int main(int argc, char** argv)
               "vkWaitForFences");
 
         // Read GPU timestamps.
-        uint64_t timestamps[2]{};
+        std::vector<uint64_t> timestamps(2 * repeats, 0);
 
         check(vkGetQueryPoolResults(
-                  device, queryPool, 0, 2,
-                  sizeof(timestamps), timestamps,
+                  device, queryPool, 0, 2 * repeats,
+                  timestamps.size() * sizeof(uint64_t), timestamps.data(),
                   sizeof(uint64_t),
                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
               "vkGetQueryPoolResults");
 
-        uint64_t ticks = timestamps[1] - timestamps[0];
-
-        if (timestampBits < 64)
-            ticks &= (1ULL << timestampBits) - 1;
-
-        double elapsedSeconds =
-            static_cast<double>(ticks) *
-            properties.limits.timestampPeriod / 1.0e9;
-
         // fmasPerIteration counts scalar FMAs per thread per iteration.
         // Each FMA counts as two floating-point operations.
-        double totalFlops =
+        const double totalFlops =
             static_cast<double>(invocationCount) *
-            ITERATIONS * fmasPerIteration * 2.0;
+            iterations * fmasPerIteration * 2.0;
 
-        double tflops =
-            totalFlops / elapsedSeconds / 1.0e12;
+        std::vector<double> elapsedSeconds(repeats);
+        std::vector<double> runTflops(repeats);
+
+        for (uint32_t run = 0; run < repeats; run++)
+        {
+            uint64_t ticks = timestamps[2 * run + 1] - timestamps[2 * run];
+
+            if (timestampBits < 64)
+                ticks &= (1ULL << timestampBits) - 1;
+
+            elapsedSeconds[run] =
+                static_cast<double>(ticks) *
+                properties.limits.timestampPeriod / 1.0e9;
+
+            runTflops[run] =
+                elapsedSeconds[run] > 0.0
+                    ? totalFlops / elapsedSeconds[run] / 1.0e12
+                    : 0.0;
+        }
+
+        uint32_t bestRun = static_cast<uint32_t>(
+            std::max_element(runTflops.begin(), runTflops.end()) -
+            runTflops.begin());
+
+        std::vector<double> sortedTflops = runTflops;
+        std::sort(sortedTflops.begin(), sortedTflops.end());
+        double medianTflops = sortedTflops[sortedTflops.size() / 2];
+
+        double meanTflops = 0.0;
+        for (double value : runTflops)
+            meanTflops += value;
+        meanTflops /= runTflops.size();
 
         std::cout << "\n========== FP16 BENCHMARK ==========\n";
         std::cout << "GPU: " << properties.deviceName << "\n";
         std::cout << "Shader: " << shaderPath << "\n";
         std::cout << "Local size: " << localSize << "\n";
+        std::cout << "Workgroups: " << workgroupCount << "\n";
         std::cout << "FMAs/iter/thread: " << fmasPerIteration << "\n";
         std::cout << "Invocations: " << invocationCount << "\n";
-        std::cout << "Iterations: " << ITERATIONS << "\n";
+        std::cout << "Iterations: " << iterations << "\n";
+
+        if (repeats > 1)
+        {
+            std::cout << "Runs: " << repeats << "\n";
+
+            for (uint32_t run = 0; run < repeats; run++)
+            {
+                std::cout << "  run " << run + 1 << ": "
+                          << std::fixed << std::setprecision(3)
+                          << elapsedSeconds[run] * 1000.0 << " ms  "
+                          << runTflops[run] << " TFLOPS\n";
+            }
+        }
+
         std::cout << "Elapsed GPU time: "
                   << std::fixed << std::setprecision(3)
-                  << elapsedSeconds * 1000.0 << " ms\n";
+                  << elapsedSeconds[bestRun] * 1000.0 << " ms (best of "
+                  << repeats << ")\n";
         std::cout << "Total operations: "
                   << std::setprecision(0) << totalFlops << "\n";
         std::cout << "FP16 performance: "
-                  << std::setprecision(3) << tflops << " TFLOPS\n";
+                  << std::setprecision(3) << runTflops[bestRun]
+                  << " TFLOPS\n";
+
+        if (repeats > 1)
+        {
+            std::cout << "Best / median / mean: "
+                      << std::setprecision(3) << runTflops[bestRun] << " / "
+                      << medianTflops << " / " << meanTflops << " TFLOPS\n";
+        }
+
         std::cout << "====================================\n";
 
         vkDeviceWaitIdle(device);

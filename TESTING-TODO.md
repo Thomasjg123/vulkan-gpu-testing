@@ -21,5 +21,6 @@ Metrics I want to add to the benchmark later. Not implemented yet.
 - BF16: only run if the device reports support; skip cleanly otherwise.
 - Memory bandwidth: different shape from the FMA tests — measure buffer
   copy/transfer throughput (bytes moved / time) rather than FLOPs.
-- Keep the same rule as `rx6600xtOPT.md`: make sure the local size and FLOP
-  count passed to the benchmark match the shader, or the result is wrong.
+- Keep the same rule as the per-card notes (`rx6600xtOPT.md`, `v620opt.md`,
+  `mi25opt.md`): make sure the local size and FLOP count passed to the
+  benchmark match the shader, or the result is wrong.

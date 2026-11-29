@@ -1,40 +1,43 @@
-# RX 6600 XT FP16 optimization notes
+# RX 6600 XT — packed FP16 optimization notes
 
-What we changed to take the benchmark from ~4.9 TFLOPS to ~19.4 TFLOPS on the
-RX 6600 XT in this machine, and why the number stopped where it did.
+How the benchmark went from ~3.5 TFLOPS (cold, scalar) to ~21.9 TFLOPS
+(sustained, packed) on an RX 6600 XT, and what was left on the table.
 
 Measured on: AMD Radeon RX 6600 XT (RADV NAVI23), Mesa 25.2.8, Ubuntu 24.04.
-`timestampPeriod = 10 ns`.
+`timestampPeriod = 10 ns`. Notes for the other cards in this machine are in
+`v620opt.md` (Radeon Pro V620) and `mi25opt.md` (Vega 10).
 
 ## Result
 
-| Shader | Config | GPU time | FP16 TFLOPS |
+| Shader | Config | Clock | FP16 TFLOPS |
 |---|---|---|---|
-| `fp16.comp` (baseline) | scalar `float16_t`, 8 accum, 256 threads | ~14.1 ms | ~4.86 |
-| `fp16_packed.comp` (optimized) | `f16vec2`, 32 accum, unroll 8, 512 threads | ~56.8 ms | ~19.35 |
+| `fp16.comp` (baseline, cold) | scalar `float16_t`, 8 accum, 256 threads, 1 run | idle → boost | 3.47 |
+| `fp16.comp` (baseline, warm) | same, 6 back-to-back runs | 2670 MHz | 7.79 |
+| `fp16_packed.comp` (old, cold) | `f16vec2`, 32 accum, unroll 8, 512 threads, 1 run | idle → boost | 17.7 |
+| `fp16_packed.comp` (old, warm) | same, 6 runs | 2670 MHz | 21.59 |
+| **`fp16_packed.comp` (current)** | `f16vec2`, 32 accum, unroll 8, 256 threads, inline constants | 2670 MHz | **21.87** |
 
-The optimized version is about **4x** the baseline and lands essentially on the
-card's game-clock FP16 peak (see "Why 19.4 is the ceiling" below).
-
-Run-to-run spread observed: baseline 4.72–5.04, packed 18.96–19.39. Best packed
-seen during tuning was 19.39.
+Run-to-run spread after warm-up is under 0.3%. This machine has three RX 6600 XT
+cards; they land at 21.5–21.9 TFLOPS depending on their sustained clock.
 
 ## Hardware reference (RX 6600 XT, Navi 23)
 
-- 32 CUs, 2048 shading units
+- 32 CUs, 2048 shading units, `gfx1030`
 - Base clock 1968 MHz, Game clock 2359 MHz, Boost clock 2589 MHz
-- Theoretical FP32: 10.60 TFLOPS at boost
-- Theoretical FP16 (2:1 packed): 21.21 TFLOPS at boost
-
-Useful derived numbers (same 2048 x 2 FLOP/cycle x clock math):
+- DPM table in this machine tops out at 2900 MHz
+- Power cap 135 W (measured draw during the run: ~103 W)
+- Theoretical FP32: `2048 × 2 × clock`
+- Theoretical packed FP16: `2048 × 2 FLOP × 2 (packed) × clock`
 
 | Clock | FP32 peak | Packed FP16 peak |
 |---|---|---|
 | 1968 MHz base | 8.06 TFLOPS | 16.12 TFLOPS |
 | 2359 MHz game | 9.66 TFLOPS | 19.33 TFLOPS |
 | 2589 MHz boost | 10.60 TFLOPS | 21.21 TFLOPS |
+| 2670 MHz sustained (measured) | 10.94 TFLOPS | **21.87 TFLOPS** |
+| 2900 MHz DPM max | 11.88 TFLOPS | 23.76 TFLOPS |
 
-## Why the baseline stopped at ~4.9 TFLOPS
+## Why the baseline stops at ~7.8 TFLOPS
 
 The baseline shader uses scalar `float16_t`:
 
@@ -44,14 +47,12 @@ a = fma(a, multiplier, addition);
 ```
 
 On RDNA2 a scalar half FMA executes at the same rate as an FP32 FMA. It does not
-use the second FP16 lane, so the hard ceiling is the FP32 rate (~9.7 TFLOPS at
-game clock), not the 2:1 FP16 rate. On top of that the loop does 8 FMAs plus
-counter/compare/branch overhead, so ~50% of the FP32 rate is expected.
+use the second FP16 lane, so the hard ceiling is the FP32 rate (~10.9 TFLOPS at
+2670 MHz), not the 2:1 FP16 rate. The loop also does 8 FMAs plus
+counter/compare/branch overhead, so ~70% of the FP32 rate is expected.
 
-Measured 4.86 TFLOPS ≈ 50% of the 9.66 TFLOPS game-clock FP32 peak, and only
-~25% of the packed FP16 peak. The instruction was the limit, not the GPU.
-
-ISA check confirmed it: the baseline emits **0** packed half2 FMAs.
+Measured 7.79 TFLOPS ≈ 71% of the 10.94 TFLOPS FP32 peak at the sustained
+clock. ISA check confirmed the baseline emits **0** packed half2 FMAs.
 
 ## What we changed
 
@@ -62,18 +63,33 @@ ISA check confirmed it: the baseline emits **0** packed half2 FMAs.
    enough ILP to hide FMA latency without exhausting registers.
 3. **Unroll the loop by 8.** 8 × 32 = 256 packed FMAs per loop body, so the
    counter/compare/branch is amortized to well under 1%.
-4. **`local_size_x = 512`.** Best occupancy/register balance on this GPU. (256
-   was close; 128 was clearly worse.)
+4. **`local_size_x = 256`.** Best occupancy/register balance on this GPU.
+   (512 is within 0.2%; 128 is clearly worse.)
+5. **Same value for multiplier and addend.** This is the one non-obvious win.
+   With `multiplier = addition = 0.5`, the AMD compiler encodes both operands
+   as *inline constants* instead of loading two VGPRs:
+
+   ```
+   v_pk_fma_f16 v1, v1, 0.5, 0.5 op_sel_hi:[1,0,0]
+   ```
+
+   Each FMA now reads only its accumulator, instead of three VGPRs. That
+   removes two register-file reads (and the bank-conflict stalls they cause)
+   per instruction. Measured gain on this card: **+1.6%**.
+
+   Any value works as long as it is not `1.0` (which would fold the FMA into an
+   add). `0.5` keeps the accumulator finite: `x = 0.5x + 0.5` converges to
+   `1.0`, so the result is exactly `2 × 32 = 64`.
 
 Core of `fp16_packed.comp`:
 
 ```glsl
-layout(local_size_x = 512) in;
+layout(local_size_x = 256) in;
 ...
 f16vec2 acc0 = f16vec2(0.1, 0.2);
 ...  // acc0 .. acc31
-f16vec2 multiplier = f16vec2(0.999);
-f16vec2 addition = f16vec2(0.001);
+f16vec2 multiplier = f16vec2(0.5);
+f16vec2 addition = f16vec2(0.5);
 
 for (uint iter = 0; iter < params.iterations; iter += 8)
 {
@@ -86,32 +102,60 @@ for (uint iter = 0; iter < params.iterations; iter += 8)
 FLOP accounting for the benchmark: 32 `f16vec2` × 2 lanes = **64 scalar FMAs
 per thread per iteration**, i.e. pass `64` as `fmasPerIteration`.
 
-## Tuning sweep (best of 4 runs, RX 6600 XT)
+## Measurement: the first run is always slow
+
+The original benchmark submitted exactly one dispatch. A GPU with no display
+attached sits in a low-power state between runs, so that dispatch spends its
+first few milliseconds ramping the clock and the reported average is 15–40%
+low. This was the source of most of the historical "19.4 is the ceiling"
+confusion: 19.4 was a warm-clock measurement and 17.9 was a cold one.
+
+`fp16_benchmark` now accepts a `repeats` argument and brackets every dispatch
+with its own timestamp pair:
+
+```bash
+./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6
+```
+
+```
+  run 1: 60.4 ms  18.2 TFLOPS   <- clock ramp
+  run 2: 50.9 ms  21.6 TFLOPS
+  run 3: 50.9 ms  21.6 TFLOPS
+  ...
+Best / median / mean: 21.6 / 21.6 / 21.0 TFLOPS
+```
+
+Use `best` for peak capability and `median` for sustained throughput.
+
+## Tuning sweep (best of runs, RX 6600 XT)
+
+Inline-constant shader (`0.5` / `0.5`), interleaved 4-round A/B, 6 repeats per
+run. Values are median-of-medians:
 
 | Variant | FP16 TFLOPS |
 |---|---|
-| scalar, 8 accum, 256 threads | 5.04 |
-| packed, 8 accum, no unroll, 256 | 10.94 |
-| packed, 8 accum, unroll 4, 256 | 11.92 |
-| packed, 8 accum, unroll 8, 256 | 12.15 |
-| packed, 16 accum, unroll 4, 256 | 15.15 |
-| packed, 32 accum, unroll 4, 256 | 17.94 |
-| packed, 32 accum, unroll 4, 512 | 19.17 |
-| packed, 24 accum, unroll 8, 512 | 19.25 |
-| **packed, 32 accum, unroll 8, 512** | **19.39** |
+| original (two VGPR constants), 32 accum, unroll 8, 512 | 21.52 |
+| **inline, 32 accum, unroll 8, 256** | **21.87** |
+| inline, 32 accum, unroll 8, 512 | 21.83 |
+| inline, 32 accum, unroll 16, 256 | 21.83 |
+| inline, 64 accum, unroll 8, 256 | 21.84 |
 
-Takeaways: packing roughly doubled throughput immediately; then more
-independent accumulators mattered more than unrolling; 512 threads beat 256;
-24 vs 32 accumulators was within noise. Diminishing returns after ~16.
+Once the operands are inline constants, accumulator count, unroll and local
+size are all within noise; the 1.6% that mattered was the register-read
+reduction. A wider sweep of 16–64 accumulators, unroll 4–32 and local size
+128–1024 confirmed the same thing: 32 / 8 / 256 is a good default but any
+sensible combination is within ~0.3%.
 
 ### Measurement trap to remember
 
-Early in the sweep, 64- and 128-thread runs looked like 33 and 18.7 TFLOPS. Those
-were **wrong**: `fp16_benchmark.cpp` originally hardcoded `WORKGROUP_SIZE = 256`,
-so it over-counted invocations (and therefore FLOPs) when the shader used fewer
-threads. The benchmark now takes the local size as an argument so the FLOP count
-matches the shader. Always make sure `local_size_x` in the shader equals the
-local size passed to the benchmark.
+Early in the original sweep, 64- and 128-thread runs looked like 33 and
+18.7 TFLOPS. Those were **wrong**: `fp16_benchmark.cpp` originally hardcoded
+`WORKGROUP_SIZE = 256`, so it over-counted invocations (and therefore FLOPs)
+when the shader used fewer threads. The benchmark now takes the local size as
+an argument so the FLOP count matches the shader. Always make sure
+`local_size_x` in the shader equals the local size passed to the benchmark.
+
+The second trap is the cold clock, described above.
 
 ## ISA proof
 
@@ -122,28 +166,41 @@ local size passed to the benchmark.
 RADV_DEBUG=asm ./fp16_benchmark 0 fp16.comp.spv 8 256 2>&1 | grep -c v_pk_fma_f16
 
 # optimized: 256 (32 accumulators x unroll 8)
-RADV_DEBUG=asm ./fp16_benchmark 0 fp16_packed.comp.spv 64 512 2>&1 | grep -c v_pk_fma_f16
+RADV_DEBUG=asm ./fp16_benchmark 0 fp16_packed.comp.spv 64 256 2>&1 | grep -c v_pk_fma_f16
 ```
 
-If the optimized shader ever reports 0, the driver did not pack the `f16vec2`
-and the performance will fall back toward the baseline.
-
-## Why 19.4 is the ceiling (don't chase 21.2)
-
-The 21.21 TFLOPS figure assumes the full 2589 MHz boost clock. A sustained ALU
-loop does not hold boost. At the **game clock of 2359 MHz**, the packed FP16 peak
-is:
+The current shader's loop body is exactly 256 `v_pk_fma_f16` plus one
+`s_add_u32`, one `s_cmp_ge_u32` and one `s_branch` (all on the scalar unit).
+Each FMA uses inline constants:
 
 ```
-2048 units x 2 FLOP x 2 (packed) x 2.359 GHz = 19.33 TFLOPS
+v_pk_fma_f16 v1, v1, 0.5, 0.5 op_sel_hi:[1,0,0]
 ```
 
-Measured 19.35 TFLOPS is therefore ~100% of the game-clock peak. The gap to
-21.21 is clock, not code. Squeezing more would mean raising clocks/power limits,
-not optimizing the shader.
+If the optimized shader ever reports 0 packed FMAs, the driver did not pack the
+`f16vec2` and performance will fall back toward the baseline.
 
-The baseline, for comparison, at 4.86 TFLOPS is ~50% of the game-clock FP32
-peak, which is normal for a loop with a scalar instruction and loop overhead.
+## Why 21.9 is the ceiling (don't chase 23.8)
+
+At the **sustained clock of 2670 MHz** the packed FP16 peak is:
+
+```
+2048 units × 2 FLOP × 2 (packed) × 2.670 GHz = 21.87 TFLOPS
+```
+
+Measured 21.87 TFLOPS is therefore 100% of the sustained-clock peak. The
+remaining gap to the 23.76 TFLOPS at the 2900 MHz DPM maximum is clock, not
+code: a sustained ALU loop settles below the top DPM entry. Forcing the highest
+state (root) and re-measuring is the only way to see more:
+
+```bash
+echo high | sudo tee /sys/class/drm/card3/device/power_dpm_force_performance_level
+# rerun the benchmark, then restore
+echo auto | sudo tee /sys/class/drm/card3/device/power_dpm_force_performance_level
+```
+
+The card drew ~103 W during the run against a 135 W cap, so it is not
+power-limited at 2670 MHz; this is the default DPM/voltage curve.
 
 ## Reproduce
 
@@ -153,21 +210,23 @@ glslc fp16_packed.comp -o fp16_packed.comp.spv
 
 g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
 
-# baseline
+# baseline (cold vs warm)
 ./fp16_benchmark 0 fp16.comp.spv 8 256
+./fp16_benchmark 0 fp16.comp.spv 8 256 4096 4096 6
 
 # optimized
-./fp16_benchmark 0 fp16_packed.comp.spv 64 512
+./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6
 ```
 
-Argument order: `[gpuIndex] [shader.spv] [fmasPerIteration] [localSize]`.
+Argument order: `[gpuIndex] [shader.spv] [fmasPerIteration] [localSize]
+[workgroupCount] [iterations] [repeats]`.
 
 ## Display stutter
 
-The optimized run is a single dispatch that keeps the GPU busy for ~57 ms
-(2,097,152 threads x 4096 iterations x 32 packed FMAs). During that window the
-compositor cannot get GPU time, so the desktop visibly hitches. This is expected
-for a saturating compute benchmark, not a bug.
+With 256 threads the packed run is a single ~25 ms dispatch; six repeats keep
+the GPU busy for ~150 ms. During that window the compositor cannot get GPU
+time, so the desktop visibly hitches. This is expected for a saturating
+compute benchmark, not a bug.
 
 Knobs if you want a shorter run (`fp16_benchmark.cpp`):
 
@@ -176,16 +235,16 @@ constexpr uint32_t WORKGROUP_COUNT = 4096;  // total threads = this x localSize
 constexpr uint32_t ITERATIONS = 4096;       // work per thread
 ```
 
-Runtime scales roughly linearly with either. For example `WORKGROUP_COUNT = 512`
-cuts the packed run to roughly 7 ms, which is much gentler on the display. The
-baseline (~14 ms) is already fairly light.
+Runtime scales roughly linearly with either. You can also override them on the
+command line (`workgroupCount`, `iterations`).
 
 Don't run the packed benchmark while gaming, recording, or on a call.
 
 ## Files touched
 
-- `fp16_packed.comp` — new optimized shader (32 `f16vec2`, unroll 8, 512 threads)
-- `fp16_benchmark.cpp` — optional `[shader] [fmasPerIteration] [localSize]`
-  arguments; defaults still match the baseline shader
+- `fp16_packed.comp` — packed `f16vec2`, 32 accumulators, unroll 8, 256
+  threads, inline-constant operands
+- `fp16_benchmark.cpp` — optional `[workgroupCount] [iterations] [repeats]`;
+  per-run timestamps and best/median/mean reporting
 - `.gitignore` — ignore all `*.spv`
-- `README.md` — build/run steps for both shaders
+- `README.md` — build/run steps, warm-up methodology, multi-GPU results
