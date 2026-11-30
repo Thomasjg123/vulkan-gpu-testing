@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) buffer Results {
+	float result[];
+};
+
+layout(push_constant) uniform Parameters {
+	uint iterations;
+} params;
+
+void main()
+{
+	uint id = gl_GlobalInvocationID.x;
+
+	//Eight independent FP32 accumulators
+	float a = 0.1;
+	float b = 0.2;
+	float c = 0.3;
+	float d = 0.4;
+	float e = 0.5;
+	float f = 0.6;
+	float g = 0.7;
+	float h = 0.8;
+
+	float multiplier = 0.999;
+	float addition = 0.001;
+
+	for(uint i = 0; i < params.iterations; i++)
+	{
+		a = fma(a, multiplier, addition);
+		b = fma(b, multiplier, addition);
+		c = fma(c, multiplier, addition);
+		d = fma(d, multiplier, addition);
+		e = fma(e, multiplier, addition);
+		f = fma(f, multiplier, addition);
+		g = fma(g, multiplier, addition);
+		h = fma(h, multiplier, addition);
+	}
+	//write results so the computation has observable output
+	result[id] = a + b + c + d + e + f + g + h;
+}

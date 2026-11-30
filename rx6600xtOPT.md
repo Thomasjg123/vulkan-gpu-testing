@@ -240,6 +240,37 @@ command line (`workgroupCount`, `iterations`).
 
 Don't run the packed benchmark while gaming, recording, or on a call.
 
+## FP32 numbers (measured 2026-11-30)
+
+Same two-shader structure as FP16: an 8-chain baseline (`fp32.comp`, plain
+`float`, same layout as `fp16.comp`) and a 32-chain high-ILP shader
+(`fp32_opt.comp`, same tuning as `fp16_packed.comp`).
+
+| Shader | Config | FP32 TFLOPS |
+|---|---|---|
+| `fp32.comp` (baseline) | `float`, 8 accum, 256 threads, 0.999/0.001 | 7.61 |
+| `fp32_opt.comp` (high ILP) | `float`, 32 accum, unroll 8, 256 threads, inline constants | 10.75 |
+
+The baseline lands at 7.61, essentially identical to the scalar FP16
+baseline (7.65): scalar FP16 runs at the FP32 rate on Navi 23, and both
+8-chain shaders are latency-bound at ~70% of the ALU rate.
+
+The 32-chain shader reaches 10.75 = 98.8% of `2048 × 2 × 2.655 GHz`, the
+sustained-clock peak measured with `rocm-smi` during the run. It saturates
+the FP32 pipe, so this is the card's true FP32 ceiling under the default DPM
+curve (slightly above the 10.60 TFLOPS spec-boost figure at 2589 MHz).
+Packed FP16 at 21.4–21.9 is exactly 2x that, as the 2:1 rate predicts, so
+the four numbers mutually confirm the clock and the unit model.
+
+**FMA-count trap (hit while writing `fp32_opt.comp`).** The first version had
+7 unrolled blocks (224 FMAs per loop body) instead of 8 (256), but the
+benchmark was still passed `32` FMAs/iteration. It reported 12.29 TFLOPS —
+113% of the ALU peak at the sustained clock, which is physically impossible.
+A number above `units × 2 × clock` is a FLOP-count bug, not a fast GPU:
+check `grep -c 'fma('` in the shader (and the ISA dump: 256
+`v_fma_f32 vN, vN, 0.5, 0.5`) before believing it. After the fix the same
+command reports 10.75.
+
 ## Files touched
 
 - `fp16_packed.comp` — packed `f16vec2`, 32 accumulators, unroll 8, 256

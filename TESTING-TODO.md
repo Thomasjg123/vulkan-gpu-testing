@@ -6,7 +6,7 @@ Metrics I want to add to the benchmark later. Not implemented yet.
 |---|---|---|
 | FP16 scalar | Scalar half-precision performance | Done — `fp16.comp` |
 | FP16 packed | Packed half-precision performance | Done — `fp16_packed.comp` |
-| FP32 | Single-precision performance | Not started |
+| FP32 | Single-precision performance | Done — `fp32.comp` (baseline), `fp32_opt.comp` (high ILP) |
 | FP64 | Double-precision performance | Not started |
 | BF16 | Brain floating-point performance, if supported | Not started |
 | Memory bandwidth | How quickly data can be moved | Not started |

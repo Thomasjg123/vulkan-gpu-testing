@@ -95,7 +95,8 @@ def run_one(args, spv, acc, local):
         result.stdout)
     if match:
         return tuple(float(v) for v in match.groups()), None
-    match = re.search(r"FP16 performance: ([0-9.]+) TFLOPS", result.stdout)
+    match = re.search(r"(?:FP16 )?Performance: ([0-9.]+) TFLOPS",
+                      result.stdout)
     if match:
         value = float(match.group(1))
         return (value, value, value), None

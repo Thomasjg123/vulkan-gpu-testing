@@ -92,6 +92,10 @@ int main(int argc, char** argv)
         // Defaults are GPU #3, fp16.comp.spv, 8 FMAs, 256 threads, which match
         // the baseline fp16.comp. For the packed shader use:
         //   ./fp16_benchmark 0 fp16_packed.comp.spv 64 256
+        // For the FP32 baseline:
+        //   ./fp16_benchmark 0 fp32.comp.spv 8 256
+        // For the high-ILP FP32 shader (32 chains, measures the ALU ceiling):
+        //   ./fp16_benchmark 0 fp32_opt.comp.spv 32 256
         //
         // repeats > 1 runs several back-to-back dispatches and reports the best
         // one. The first dispatch wakes the GPU from its idle clock, so a
@@ -161,7 +165,9 @@ int main(int argc, char** argv)
         std::cout << "\nSelected GPU #" << gpuIndex << "\n";
         std::cout << "Name: " << properties.deviceName << "\n";
 
-        // Check FP16 support.
+        // Query FP16 support. The benchmark runs whatever shader it is given
+        // (FP16, FP32, ...), so FP16 is only enabled when the device has it.
+        // FP32 is mandatory in Vulkan, so nothing needs checking for it.
         VkPhysicalDeviceShaderFloat16Int8Features supported{};
         supported.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -172,10 +178,10 @@ int main(int argc, char** argv)
 
         vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
 
-        if (!supported.shaderFloat16)
-            throw std::runtime_error("This GPU does not support shader FP16");
+        bool fp16Supported = supported.shaderFloat16;
 
-        std::cout << "FP16 arithmetic: Supported\n";
+        std::cout << "FP16 arithmetic: "
+                  << (fp16Supported ? "Supported" : "not supported") << "\n";
 
         // Find a compute queue that supports timestamps.
         uint32_t queueFamilyCount = 0;
@@ -206,7 +212,7 @@ int main(int argc, char** argv)
         uint32_t timestampBits =
             queueFamilies[queueFamily].timestampValidBits;
 
-        // Create logical device with FP16 enabled.
+        // Create logical device, with FP16 enabled when the device has it.
         float priority = 1.0f;
 
         VkDeviceQueueCreateInfo queueInfo{};
@@ -222,7 +228,7 @@ int main(int argc, char** argv)
 
         VkDeviceCreateInfo deviceInfo{};
         deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        deviceInfo.pNext = &enableFp16;
+        deviceInfo.pNext = fp16Supported ? &enableFp16 : nullptr;
         deviceInfo.queueCreateInfoCount = 1;
         deviceInfo.pQueueCreateInfos = &queueInfo;
 
@@ -513,7 +519,7 @@ int main(int argc, char** argv)
             meanTflops += value;
         meanTflops /= runTflops.size();
 
-        std::cout << "\n========== FP16 BENCHMARK ==========\n";
+        std::cout << "\n========== FMA BENCHMARK ==========\n";
         std::cout << "GPU: " << properties.deviceName << "\n";
         std::cout << "Shader: " << shaderPath << "\n";
         std::cout << "Local size: " << localSize << "\n";
@@ -541,7 +547,7 @@ int main(int argc, char** argv)
                   << repeats << ")\n";
         std::cout << "Total operations: "
                   << std::setprecision(0) << totalFlops << "\n";
-        std::cout << "FP16 performance: "
+        std::cout << "Performance: "
                   << std::setprecision(3) << runTflops[bestRun]
                   << " TFLOPS\n";
 

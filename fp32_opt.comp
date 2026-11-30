@@ -1,0 +1,342 @@
+// FP32 compute benchmark, high ILP.
+//
+// fp32.comp mirrors the fp16.comp baseline (8 independent scalar FMA
+// chains). That is the right structure for comparing scalar FP16 against
+// FP32, but on Navi 23 an 8-chain shader is latency-bound and reaches only
+// ~70% of the ALU limit. This shader uses the same tuning as
+// fp16_packed.comp to measure the card's true FP32 ALU rate
+// (shader units x 2 FLOP x clock):
+//
+//   - 32 independent float accumulators, enough ILP to hide FMA latency
+//     without exhausting registers.
+//   - unroll 8: amortizes the loop counter/compare/branch overhead.
+//   - local_size_x = 256: marginally best occupancy on these GPUs.
+//   - multiplier == addition == 0.5. The AMD compiler then encodes both
+//     operands as *inline constants* instead of loading two VGPRs, so each
+//     v_fma_f32 reads only its accumulator. Any value works as long as
+//     multiplier != 1.0 (or the FMA folds into an add); 0.5 keeps the
+//     accumulator finite (it converges to 1.0).
+//   - 32 FP32 FMAs per thread per iteration.
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) buffer Results {
+	float result[];
+};
+
+layout(push_constant) uniform Parameters {
+	uint iterations;
+} params;
+
+void main()
+{
+	uint id = gl_GlobalInvocationID.x;
+
+	// 32 independent accumulators.
+	float acc0 = 0.100;
+	float acc1 = 0.137;
+	float acc2 = 0.174;
+	float acc3 = 0.211;
+	float acc4 = 0.248;
+	float acc5 = 0.285;
+	float acc6 = 0.322;
+	float acc7 = 0.359;
+	float acc8 = 0.396;
+	float acc9 = 0.433;
+	float acc10 = 0.470;
+	float acc11 = 0.507;
+	float acc12 = 0.544;
+	float acc13 = 0.581;
+	float acc14 = 0.618;
+	float acc15 = 0.655;
+	float acc16 = 0.692;
+	float acc17 = 0.729;
+	float acc18 = 0.766;
+	float acc19 = 0.803;
+	float acc20 = 0.137;
+	float acc21 = 0.174;
+	float acc22 = 0.211;
+	float acc23 = 0.248;
+	float acc24 = 0.285;
+	float acc25 = 0.322;
+	float acc26 = 0.359;
+	float acc27 = 0.396;
+	float acc28 = 0.433;
+	float acc29 = 0.470;
+	float acc30 = 0.507;
+	float acc31 = 0.544;
+
+	// Same value for both operands: emitted as inline constants (0.5, 0.5),
+	// so the FMA has no constant-register reads. Result converges to 32.
+	float multiplier = 0.5;
+	float addition = 0.5;
+
+	for (uint iter = 0; iter < params.iterations; iter += 8)
+	{
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+		acc0 = fma(acc0, multiplier, addition);
+		acc1 = fma(acc1, multiplier, addition);
+		acc2 = fma(acc2, multiplier, addition);
+		acc3 = fma(acc3, multiplier, addition);
+		acc4 = fma(acc4, multiplier, addition);
+		acc5 = fma(acc5, multiplier, addition);
+		acc6 = fma(acc6, multiplier, addition);
+		acc7 = fma(acc7, multiplier, addition);
+		acc8 = fma(acc8, multiplier, addition);
+		acc9 = fma(acc9, multiplier, addition);
+		acc10 = fma(acc10, multiplier, addition);
+		acc11 = fma(acc11, multiplier, addition);
+		acc12 = fma(acc12, multiplier, addition);
+		acc13 = fma(acc13, multiplier, addition);
+		acc14 = fma(acc14, multiplier, addition);
+		acc15 = fma(acc15, multiplier, addition);
+		acc16 = fma(acc16, multiplier, addition);
+		acc17 = fma(acc17, multiplier, addition);
+		acc18 = fma(acc18, multiplier, addition);
+		acc19 = fma(acc19, multiplier, addition);
+		acc20 = fma(acc20, multiplier, addition);
+		acc21 = fma(acc21, multiplier, addition);
+		acc22 = fma(acc22, multiplier, addition);
+		acc23 = fma(acc23, multiplier, addition);
+		acc24 = fma(acc24, multiplier, addition);
+		acc25 = fma(acc25, multiplier, addition);
+		acc26 = fma(acc26, multiplier, addition);
+		acc27 = fma(acc27, multiplier, addition);
+		acc28 = fma(acc28, multiplier, addition);
+		acc29 = fma(acc29, multiplier, addition);
+		acc30 = fma(acc30, multiplier, addition);
+		acc31 = fma(acc31, multiplier, addition);
+	}
+
+	// Collapse the accumulators into one value and store it.
+	float sum = acc0 + acc1 + acc2 + acc3 + acc4 + acc5 + acc6 + acc7 +
+	            acc8 + acc9 + acc10 + acc11 + acc12 + acc13 + acc14 + acc15 +
+	            acc16 + acc17 + acc18 + acc19 + acc20 + acc21 + acc22 + acc23 +
+	            acc24 + acc25 + acc26 + acc27 + acc28 + acc29 + acc30 + acc31;
+	result[id] = sum;
+}

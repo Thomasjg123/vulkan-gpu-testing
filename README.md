@@ -7,6 +7,8 @@ Small standalone programs plus compute shaders:
 | `gpu_detect.cpp` | Lists every Vulkan device the driver exposes: name, vendor, type, API version, memory heaps |
 | `fp16.comp` | GLSL compute shader: 8 independent `float16_t` FMA chains per thread (baseline) |
 | `fp16_packed.comp` | Optimized shader: packed `f16vec2` FMAs, 32 accumulators, inline-constant operands |
+| `fp32.comp` | GLSL compute shader: 8 independent `float` FMA chains per thread (FP32 baseline) |
+| `fp32_opt.comp` | Optimized FP32 shader: 32 `float` accumulators, unroll 8, inline-constant operands |
 | `fp16_benchmark.cpp` | Builds a compute pipeline, runs a shader, times it on the GPU, prints TFLOPS |
 | `tune.py` | Generates shader variants and sweeps accumulator/unroll/local-size combinations |
 | `rx6600xtOPT.md` | Optimization notes and measurements for the RX 6600 XT (Navi 23) |
@@ -140,6 +142,13 @@ for what it does on each card), compile it as well:
 glslc fp16_packed.comp -o fp16_packed.comp.spv
 ```
 
+For the FP32 shaders:
+
+```bash
+glslc fp32.comp -o fp32.comp.spv
+glslc fp32_opt.comp -o fp32_opt.comp.spv
+```
+
 Expected result: no output, exit code 0. Confirm the file exists and is non-empty:
 
 ```bash
@@ -258,7 +267,7 @@ Selected GPU #0
 Name: AMD Radeon RX 6600 XT (RADV NAVI23)
 FP16 arithmetic: Supported
 
-========== FP16 BENCHMARK ==========
+========== FMA BENCHMARK ==========
 GPU: AMD Radeon RX 6600 XT (RADV NAVI23)
 Shader: fp16.comp.spv
 Local size: 256
@@ -266,9 +275,9 @@ Workgroups: 4096
 FMAs/iter/thread: 8
 Invocations: 1048576
 Iterations: 4096
-Elapsed GPU time: 19.805 ms (best of 1)
+Elapsed GPU time: 14.112 ms (best of 1)
 Total operations: 68719476736
-FP16 performance: 3.470 TFLOPS
+Performance: 4.869 TFLOPS
 ====================================
 ```
 
@@ -292,12 +301,15 @@ sustained rate:
 
 ```bash
 ./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6
+./fp16_benchmark 0 fp32.comp.spv 8 256 4096 4096 6
+./fp16_benchmark 0 fp32_opt.comp.spv 32 256 4096 4096 6
 ```
 
 `fmasPerIteration` must match what the shader does, otherwise the reported
-TFLOPS is wrong: 8 for `fp16.comp` (8 scalar FMAs), 64 for `fp16_packed.comp`
-(32 `f16vec2` × 2 lanes). `localSize` must match `local_size_x` in the shader
-(256 for both).
+TFLOPS is wrong: 8 for `fp16.comp` and `fp32.comp` (8 scalar FMAs), 32 for
+`fp32_opt.comp` (32 `float` accumulators), 64 for `fp16_packed.comp`
+(32 `f16vec2` × 2 lanes). `localSize` must match `local_size_x` in the
+shader (256 for all of them).
 
 `repeats` submits that many dispatches back-to-back with a timestamp pair
 around each one. The first one warms the clock; the program prints every run
@@ -461,6 +473,8 @@ vulkaninfo --summary
 # 2. shaders
 glslc fp16.comp -o fp16.comp.spv
 glslc fp16_packed.comp -o fp16_packed.comp.spv
+glslc fp32.comp -o fp32.comp.spv
+glslc fp32_opt.comp -o fp32_opt.comp.spv
 
 # 3. programs
 g++ -O2 -std=c++17 gpu_detect.cpp -lvulkan -o gpu_detect
@@ -468,8 +482,10 @@ g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
 
 # 4. list devices, then benchmark the one you want
 ./gpu_detect
-./fp16_benchmark 0 fp16.comp.spv 8 256 4096 4096 6          # baseline (~7.8 TFLOPS)
-./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6  # optimized (~21.9 TFLOPS)
+./fp16_benchmark 0 fp16.comp.spv 8 256 4096 4096 6          # FP16 baseline (~7.8 TFLOPS)
+./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6  # FP16 packed (~21.9 TFLOPS)
+./fp16_benchmark 0 fp32.comp.spv 8 256 4096 4096 6          # FP32 baseline (~7.6 TFLOPS)
+./fp16_benchmark 0 fp32_opt.comp.spv 32 256 4096 4096 6     # FP32 high-ILP (~10.7 TFLOPS)
 ```
 
 The trailing `6` is `repeats`: back-to-back dispatches with the best one
