@@ -5,3 +5,4 @@
 gpu_detect
 fp16_benchmark
 mem_benchmark
+tune

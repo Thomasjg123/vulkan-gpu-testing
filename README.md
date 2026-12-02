@@ -15,7 +15,7 @@ Small standalone programs plus compute shaders:
 | `mem_write.comp` | Memory shader: full write, fills each element with its own index |
 | `fp16_benchmark.cpp` | Builds a compute pipeline, runs a shader, times it on the GPU, prints TFLOPS |
 | `mem_benchmark.cpp` | Same, for the memory shaders: reports GB/s instead of TFLOPS |
-| `tune.py` | Generates shader variants and sweeps accumulator/unroll/local-size combinations |
+| `tune.cpp` | Generates shader variants for all four tests (fp16, fp32, fp64, memory), compiles them, sweeps the combinations with the benchmark binaries, prints ranked tables |
 | `rx6600xtOPT.md` | Optimization notes and measurements for the RX 6600 XT (Navi 23) |
 | `v620opt.md` | Optimization notes and measurements for the Radeon Pro V620 (Navi 21) |
 | `mi25opt.md` | Optimization notes and measurements for the Vega 10 / MI25-class card |
@@ -245,13 +245,20 @@ Notes on what you are seeing:
 
 ---
 
-## Step 6 — Compile the benchmark
+## Step 6 — Compile the benchmark (and the tuner)
 
 ```bash
 g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
 ```
 
-Expected result: no output, exit code 0.
+The optional tuning tool does not link Vulkan (it only drives the benchmark
+binaries), so it needs no `-lvulkan`:
+
+```bash
+g++ -O2 -std=c++17 tune.cpp -o tune
+```
+
+Expected result: no output, exit code 0 for each.
 
 Same failure meanings as Step 4.
 
@@ -370,18 +377,48 @@ echo auto | sudo tee /sys/class/drm/card*/device/power_dpm_force_performance_lev
 
 ### Tuning
 
-`tune.py` generates shader variants, compiles them into a temp directory, and
-sweeps them with the same warm-up protocol:
+`tune` (from `tune.cpp`, no `-lvulkan` needed: it only drives the other
+programs) generates shader variants for every test, compiles them with
+`glslc` into a temp directory, and sweeps them with the same warm-up
+protocol as running the benchmarks by hand:
 
 ```bash
-python3 tune.py 0                       # default grid on GPU 0
-python3 tune.py 3 --grid 32:8:256,48:16:256,64:8:256
-python3 tune.py 0 --constants two       # old 0.999/0.001 operands
+g++ -O2 -std=c++17 tune.cpp -o tune
+
+./tune 0                                         # all targets on GPU 0
+./tune 0 --target fp16                           # fp16 packed only
+./tune 3 --target fp32,mem                       # a subset
+./tune 0 --target fp16 --grid 32:8:256,48:16:256,64:8:256
+./tune 0 --target mem --mem-grid 128:4096,256:4096,512:2048
+./tune 0 --constants two                         # old 0.999/0.001 operands
 ```
 
-Grid entries are `ACC:UNROLL:LOCAL`. ACC is the number of `f16vec2`
-accumulators, so the benchmark's `fmasPerIteration` is `2*ACC`. The script
-never modifies `fp16_packed.comp`.
+The four targets and their grid syntax:
+
+- `fp16` — packed `f16vec2` variants of `fp16_packed.comp`. Grid entries are
+  `ACC:UNROLL:LOCAL`; ACC is the number of `f16vec2` accumulators, so the
+  benchmark's `fmasPerIteration` is `2*ACC`.
+- `fp32` — the same shape with scalar `float` accumulators (variants of
+  `fp32_opt.comp`); `fmasPerIteration = ACC`.
+- `fp64` — the same shape with scalar `double` accumulators (high-ILP
+  variants of `fp64.comp`); `fmasPerIteration = ACC`. Skips cleanly on GPUs
+  without `shaderFloat64`.
+- `mem` — `mem_copy`/`mem_read`/`mem_write` regenerated with each grid's
+  `local_size_x`. Grid entries are `LOCAL:WORKGROUPS`, one ranked table per
+  mode; buffer size comes from `--buffer-mb` (2048 by default).
+
+The default FMA grid is `32:8:256,32:8:512,32:16:256,48:8:256,64:8:256`;
+`--rounds` (default 2) repeats the whole grid in shuffled order and
+`--repeats` (default 6) sets the back-to-back dispatches per measurement.
+UNROLL must divide `--iterations`. A variant that fails (e.g. a local size
+the driver rejects) prints an ERROR line and the sweep continues.
+
+The repository shaders are never modified; generated variants live in the
+temp directory (`--keep` keeps the whole thing). Each target's winner is also
+copied to a stable name — `tune-best-<target>.spv` and `.comp` in the system
+temp dir (e.g. `/tmp/tune-best-fp16.spv`) — and the final table prints a
+re-run command for it, so you can benchmark or inspect the winner after the
+sweep without passing `--keep`.
 
 Sanity checks on the number:
 - Software renderer (llvmpipe): roughly `0.01–0.1 TFLOPS`.
@@ -619,6 +656,7 @@ glslc mem_write.comp -o mem_write.comp.spv
 g++ -O2 -std=c++17 gpu_detect.cpp -lvulkan -o gpu_detect
 g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
 g++ -O2 -std=c++17 mem_benchmark.cpp -lvulkan -o mem_benchmark
+g++ -O2 -std=c++17 tune.cpp -o tune
 
 # 4. list devices, then benchmark the one you want
 ./gpu_detect
@@ -632,6 +670,10 @@ g++ -O2 -std=c++17 mem_benchmark.cpp -lvulkan -o mem_benchmark
 ./mem_benchmark 0 mem_copy.comp.spv copy 2048 256 4096 6    # (~215 GB/s)
 ./mem_benchmark 0 mem_read.comp.spv read 2048 256 4096 6    # (~258 GB/s)
 ./mem_benchmark 0 mem_write.comp.spv write 2048 256 4096 6  # (~219 GB/s)
+
+# 6. sweep the tunables (all targets; see the Tuning section)
+./tune 0                                             # all four targets
+./tune 0 --target fp16                               # one target
 ```
 
 The trailing `6` is `repeats`: back-to-back dispatches with the best one
