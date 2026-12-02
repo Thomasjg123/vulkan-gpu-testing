@@ -1,0 +1,41 @@
+#version 450
+// Pure read test: every element of the source buffer is read once per
+// dispatch.
+//
+// The data cannot simply be discarded (the compiler would delete the
+// loads), so each thread accumulates a running sum and stores it into the
+// small result buffer. The store is one uint per thread — negligible next
+// to a full buffer read — and keeps the loads live.
+//
+// Same access shape as mem_copy.comp: four independent reads per iteration,
+// threads striding by the total thread count (grid size), so every element
+// is read exactly once.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Src {
+	uint data[];
+} src;
+
+layout(set = 0, binding = 1) writeonly buffer Out {
+	uint data[];
+} outData;
+
+void main()
+{
+	uint id = gl_GlobalInvocationID.x;
+	uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;   // grid size
+	uint n = src.data.length() & ~3u;   // work in groups of four uints
+	uint base = id * 4;
+	uint sum = 0;
+
+	for (uint i = base; i < n; i += stride * 4)
+	{
+		sum += src.data[i + 0];
+		sum += src.data[i + 1];
+		sum += src.data[i + 2];
+		sum += src.data[i + 3];
+	}
+
+	outData.data[id] = sum;
+}

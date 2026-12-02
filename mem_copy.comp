@@ -1,0 +1,46 @@
+#version 450
+// Full buffer-to-buffer copy: one complete read plus one complete write of
+// the buffer per dispatch.
+//
+// Access shape: each iteration moves four consecutive uints (16 bytes) as
+// independent accesses, and threads stride through the buffer by the total
+// thread count (gl_NumWorkGroups.x * gl_WorkGroupSize.x), so every element
+// is touched exactly once and consecutive threads hit consecutive addresses
+// (fully coalesced). The stride must be the grid size, not the workgroup
+// size: with the local size as stride, thread N and thread N + localSize
+// both cover the same elements and the benchmark over-counts work by the
+// number of workgroups. The four independent loads per iteration can be in
+// flight while the previous stores drain — that is what keeps the memory
+// pipe full. A one-element-per-iteration loop compiles to (load, wait,
+// store) per iteration, which measures latency, not bandwidth.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Src {
+	uint data[];
+} src;
+
+layout(set = 0, binding = 1) writeonly buffer Dst {
+	uint data[];
+} dst;
+
+void main()
+{
+	uint id = gl_GlobalInvocationID.x;
+	uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;   // grid size
+	uint n = src.data.length() & ~3u;   // work in groups of four uints
+	uint base = id * 4;
+
+	for (uint i = base; i < n; i += stride * 4)
+	{
+		uint x0 = src.data[i + 0];
+		uint x1 = src.data[i + 1];
+		uint x2 = src.data[i + 2];
+		uint x3 = src.data[i + 3];
+
+		dst.data[i + 0] = x0;
+		dst.data[i + 1] = x1;
+		dst.data[i + 2] = x2;
+		dst.data[i + 3] = x3;
+	}
+}

@@ -1,0 +1,30 @@
+#version 450
+// Pure write test: every element of the destination buffer is written once
+// per dispatch. Stores to a storage buffer are side effects, so the compiler
+// cannot remove them; no dummy read is needed.
+//
+// Access shape as mem_copy.comp: threads stride through the buffer by the
+// total thread count (grid size), so every element is written exactly once.
+//
+// The fill pattern is one uvec4 vector store per iteration (the element's
+// own index).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 1) writeonly buffer Dst {
+	uvec4 data[];
+} dst;
+
+void main()
+{
+	uint id = gl_GlobalInvocationID.x;
+	uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;   // grid size
+	uint n = dst.data.length();
+	uint base = id;
+
+	for (uint i = base; i < n; i += stride)
+	{
+		uint e = i * 4;
+		dst.data[i] = uvec4(e + 0, e + 1, e + 2, e + 3);
+	}
+}

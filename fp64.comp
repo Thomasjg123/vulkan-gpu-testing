@@ -1,0 +1,54 @@
+// FP64 compute benchmark, baseline.
+//
+// Mirrors fp32.comp (8 independent FMA chains per thread), just in double.
+// Vulkan gates double precision behind the shaderFloat64 feature, which most
+// consumer GPUs do not expose; the benchmark checks it and skips cleanly
+// when the device lacks it. On hardware that does (e.g. Vega 10) the rate
+// is typically 1/16 or 1/32 of the FP32 rate.
+//
+// The result is converted back to float for storage: the shared result
+// buffer in the benchmark is a float array.
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) buffer Results {
+	float result[];
+};
+
+layout(push_constant) uniform Parameters {
+	uint iterations;
+} params;
+
+void main()
+{
+	uint id = gl_GlobalInvocationID.x;
+
+	//Eight independent FP64 accumulators
+	double a = 0.1;
+	double b = 0.2;
+	double c = 0.3;
+	double d = 0.4;
+	double e = 0.5;
+	double f = 0.6;
+	double g = 0.7;
+	double h = 0.8;
+
+	double multiplier = 0.999;
+	double addition = 0.001;
+
+	for(uint i = 0; i < params.iterations; i++)
+	{
+		a = fma(a, multiplier, addition);
+		b = fma(b, multiplier, addition);
+		c = fma(c, multiplier, addition);
+		d = fma(d, multiplier, addition);
+		e = fma(e, multiplier, addition);
+		f = fma(f, multiplier, addition);
+		g = fma(g, multiplier, addition);
+		h = fma(h, multiplier, addition);
+	}
+	//write results so the computation has observable output
+	result[id] = float(a + b + c + d + e + f + g + h);
+}

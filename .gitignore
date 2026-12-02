@@ -4,3 +4,4 @@
 # Programs built by g++ (see README Steps 4 and 6)
 gpu_detect
 fp16_benchmark
+mem_benchmark

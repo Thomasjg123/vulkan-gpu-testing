@@ -240,7 +240,7 @@ command line (`workgroupCount`, `iterations`).
 
 Don't run the packed benchmark while gaming, recording, or on a call.
 
-## FP32 numbers (measured 2026-11-30)
+## FP32 and FP64 numbers (measured 2026-11-30)
 
 Same two-shader structure as FP16: an 8-chain baseline (`fp32.comp`, plain
 `float`, same layout as `fp16.comp`) and a 32-chain high-ILP shader
@@ -262,6 +262,44 @@ curve (slightly above the 10.60 TFLOPS spec-boost figure at 2589 MHz).
 Packed FP16 at 21.4–21.9 is exactly 2x that, as the 2:1 rate predicts, so
 the four numbers mutually confirm the clock and the unit model.
 
+### FP64
+
+| Shader | Config | FP64 TFLOPS |
+|---|---|---|
+| `fp64.comp` | `double`, 8 accum, 256 threads, 0.999/0.001 | 0.662 |
+
+RADV exposes `shaderFloat64` on NAVI 23, and the ISA contains real
+`v_fma_f64` / `v_add_f64` instructions — this is hardware FP64, not
+emulation. Measured 0.662 is 98.6% of the measured FP32 peak divided by 16
+(10.746 / 16 = 0.672): the card runs FP64 at exactly the 1/16 rate the TODO
+predicted for consumer parts.
+
+The 8-chain baseline saturates the pipe because a 1/16-rate unit needs
+1/16th the ILP to stay busy: the same shape that is latency-bound at ~71%
+on the FP32 pipe reaches ~99% here, so no high-ILP FP64 variant is needed.
+
+On a GPU without `shaderFloat64` the benchmark reads the shader's SPIR-V
+`OpCapability Float64` and exits 0 with a message instead of failing at
+pipeline creation.
+
+### BF16
+
+Not measured: this card does not expose `VK_KHR_shader_bfloat16` (checked
+with `vulkaninfo`; 188 device extensions, no bfloat16). RADV landed the
+extension in Mesa 25.2 but only enables it on RDNA4 (GFX12) — RDNA3 was left
+disabled over precision issues — so RDNA2 like this card is not exposed at
+all. The local toolchain also predates it: Vulkan headers are v275 (API
+1.3.275) and `glslc` is 2023.8, while `SPV_KHR_bfloat16` was ratified for
+Vulkan 1.4.311 in 2025, so no bf16 shader exists in this repo and one cannot
+even be compiled here.
+
+The benchmark still handles it symmetrically to FP16/FP64: it prints
+`BF16 arithmetic: not supported`, and given a shader that declares the
+SPV_KHR_bfloat16 capabilities (5116-5118, not in the local `spirv.h`) on a
+device lacking the extension it exits 0 with a message. The skip path was
+verified with a synthetic 28-byte `.spv` carrying only
+`OpCapability BFloat16TypeKHR`.
+
 **FMA-count trap (hit while writing `fp32_opt.comp`).** The first version had
 7 unrolled blocks (224 FMAs per loop body) instead of 8 (256), but the
 benchmark was still passed `32` FMAs/iteration. It reported 12.29 TFLOPS —
@@ -271,11 +309,61 @@ check `grep -c 'fma('` in the shader (and the ISA dump: 256
 `v_fma_f32 vN, vN, 0.5, 0.5`) before believing it. After the fix the same
 command reports 10.75.
 
+## Memory bandwidth (measured 2026-11-30)
+
+`mem_benchmark.cpp` + `mem_copy.comp` / `mem_read.comp` / `mem_write.comp`:
+two device-local 2 GB buffers, every element touched exactly once,
+timestamped repeats like the FMA benchmark.
+
+Hardware: 128-bit GDDR6 at 16 Gbps → `16 Gbps / 8 × 128 bit = 256 GB/s`
+peak.
+
+| Mode | Best | Median | vs 256 GB/s |
+|---|---|---|---|
+| `mem_read.comp` | 258.0 | 252.5 | ~100% |
+| `mem_write.comp` | 218.7 | 207.8 | 85% |
+| `mem_copy.comp` | 215.2 | 204.6 | 84% |
+
+Read hits the datasheet peak, so the bus is the reference: write-only is 85%
+of it and the simultaneous read+write copy is 84%. That pattern (read ≈
+peak, copy ≈ 80–90%) is what a healthy 128-bit GDDR6 part looks like.
+
+### Stride trap (hit while writing the shaders)
+
+The first version of the shaders strided by `gl_WorkGroupSize.x` (256, the
+local size) instead of `gl_NumWorkGroups.x * gl_WorkGroupSize.x` (the grid
+size). With a local-size stride, thread N and thread N + localSize both
+cover the same elements, so each element is written (or read) by as many
+threads as there are workgroups. The data still checks out — a copy of a
+pattern onto itself is idempotent — but the GPU does up to `workgroups`
+times the real work, so the reported GB/s is meaningless in either
+direction (the 64 MB buffer measured "0.15 GB/s" while the bus was actually
+saturating). The grid-size stride makes the work exactly one pass. Same
+family as the FMA-count trap above: if a memory number is far off the
+datasheet peak, check the loop coverage before checking anything else.
+
+### Write-shader trap (binding convention)
+
+`mem_write.comp` originally declared its destination at binding 0, while the
+benchmark binds the read source at 0 and the destination at 1. The write
+silently went into the source buffer and any readback of the destination
+saw untouched memory. All three shaders now use the same convention:
+binding 0 = read source, binding 1 = write destination, and the benchmark
+refuses a shader whose declared bindings do not match the requested mode.
+
 ## Files touched
 
+- `mem_copy.comp`, `mem_read.comp`, `mem_write.comp` — device-local VRAM
+  bandwidth shaders (grid-strided 16-byte accesses)
+- `mem_benchmark.cpp` — memory bandwidth benchmark, GB/s reporting,
+  SPIR-V binding check, device-local heap check
 - `fp16_packed.comp` — packed `f16vec2`, 32 accumulators, unroll 8, 256
   threads, inline-constant operands
+- `fp32.comp`, `fp32_opt.comp` — FP32 baseline and 32-chain high-ILP shader
+- `fp64.comp` — FP64 baseline (8 `double` chains)
 - `fp16_benchmark.cpp` — optional `[workgroupCount] [iterations] [repeats]`;
-  per-run timestamps and best/median/mean reporting
+  per-run timestamps and best/median/mean reporting; FP16/FP64/BF16 feature
+  query with a clean skip when the shader needs a width the GPU lacks
+- `TESTING-TODO.md` — per-metric status
 - `.gitignore` — ignore all `*.spv`
 - `README.md` — build/run steps, warm-up methodology, multi-GPU results

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <cstring>
 
 // Benchmark settings
 constexpr uint32_t WORKGROUP_COUNT = 4096;
@@ -45,6 +46,61 @@ std::vector<uint32_t> loadShader(const char* filename)
     file.read(reinterpret_cast<char*>(code.data()), size);
 
     return code;
+}
+
+// Report which optional floating point capabilities a SPIR-V binary
+// declares. OpCapability (opcode 17) is a two-word instruction whose second
+// word is the capability: 9 and 10 are SpvCapabilityFloat16 and
+// SpvCapabilityFloat64 (see spirv.h); 5116-5118 are the BFloat16*KHR
+// capabilities added by SPV_KHR_bfloat16 (ratified 2025, not in the local
+// spirv.h, which predates it). The driver refuses to build a pipeline for a
+// shader that declares a capability the device lacks, so checking this up
+// front lets the benchmark skip cleanly instead of failing at pipeline
+// creation with a driver error.
+struct ShaderCapabilities
+{
+    bool float16 = false;
+    bool float64 = false;
+    bool bfloat16 = false;
+};
+
+ShaderCapabilities inspectShader(const std::vector<uint32_t>& code)
+{
+    ShaderCapabilities caps{};
+
+    for (size_t i = 5; i < code.size(); i++)   // skip the 5-word header
+    {
+        uint32_t wordCount = code[i] >> 16;
+        uint32_t opcode = code[i] & 0xFFFF;
+
+        if (wordCount == 0)
+            break;
+
+        if (opcode == 17 /* SpvOpCapability */ &&
+            wordCount >= 2 && i + 2 <= code.size())
+        {
+            switch (code[i + 1])
+            {
+            case 9:                            // SpvCapabilityFloat16
+                caps.float16 = true;
+                break;
+            case 10:                           // SpvCapabilityFloat64
+                caps.float64 = true;
+                break;
+            case 5116:                         // BFloat16TypeKHR
+            case 5117:                         // BFloat16DotProductKHR
+            case 5118:                         // BFloat16CooperativeMatrixKHR
+                caps.bfloat16 = true;
+                break;
+            default:
+                break;
+            }
+        }
+
+        i += wordCount - 1;
+    }
+
+    return caps;
 }
 
 uint32_t findMemoryType(
@@ -96,6 +152,9 @@ int main(int argc, char** argv)
         //   ./fp16_benchmark 0 fp32.comp.spv 8 256
         // For the high-ILP FP32 shader (32 chains, measures the ALU ceiling):
         //   ./fp16_benchmark 0 fp32_opt.comp.spv 32 256
+        // For the FP64 baseline (exits 0 with a message on GPUs that lack
+        // shaderFloat64, which most consumer cards do):
+        //   ./fp16_benchmark 0 fp64.comp.spv 8 256
         //
         // repeats > 1 runs several back-to-back dispatches and reports the best
         // one. The first dispatch wakes the GPU from its idle clock, so a
@@ -165,23 +224,87 @@ int main(int argc, char** argv)
         std::cout << "\nSelected GPU #" << gpuIndex << "\n";
         std::cout << "Name: " << properties.deviceName << "\n";
 
-        // Query FP16 support. The benchmark runs whatever shader it is given
-        // (FP16, FP32, ...), so FP16 is only enabled when the device has it.
-        // FP32 is mandatory in Vulkan, so nothing needs checking for it.
-        VkPhysicalDeviceShaderFloat16Int8Features supported{};
-        supported.sType =
+        // Query which floating point widths the device can do in shaders.
+        // FP32 is mandatory in Vulkan, so only FP16, FP64 and BF16 need
+        // checking. FP16 is a Vulkan 1.2 feature (queried through the
+        // features2 chain); FP64 is a core feature; BF16 is the
+        // VK_KHR_shader_bfloat16 device extension (Vulkan 1.4.311), which the
+        // installed headers predate, so it is checked by extension name. The
+        // benchmark runs whatever shader it is given; each feature is enabled
+        // only when the device has it.
+        VkPhysicalDeviceShaderFloat16Int8Features supported16{};
+        supported16.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
 
-        VkPhysicalDeviceFeatures2 features{};
-        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        features.pNext = &supported;
+        VkPhysicalDeviceFeatures2 supported{};
+        supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        supported.pNext = &supported16;
 
-        vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+        vkGetPhysicalDeviceFeatures2(physicalDevice, &supported);
 
-        bool fp16Supported = supported.shaderFloat16;
+        bool fp16Supported = supported16.shaderFloat16;
+        bool fp64Supported = supported.features.shaderFloat64;
+
+        bool bf16Supported = false;
+        uint32_t extensionCount = 0;
+
+        if (vkEnumerateDeviceExtensionProperties(
+                physicalDevice, nullptr, &extensionCount, nullptr)
+                == VK_SUCCESS &&
+            extensionCount > 0)
+        {
+            std::vector<VkExtensionProperties> extensions(extensionCount);
+
+            vkEnumerateDeviceExtensionProperties(
+                physicalDevice, nullptr, &extensionCount, extensions.data());
+
+            for (const auto& extension : extensions)
+            {
+                if (std::strcmp(extension.extensionName,
+                                "VK_KHR_shader_bfloat16") == 0)
+                {
+                    bf16Supported = true;
+                    break;
+                }
+            }
+        }
 
         std::cout << "FP16 arithmetic: "
                   << (fp16Supported ? "Supported" : "not supported") << "\n";
+        std::cout << "FP64 arithmetic: "
+                  << (fp64Supported ? "Supported" : "not supported") << "\n";
+        std::cout << "BF16 arithmetic: "
+                  << (bf16Supported ? "Supported" : "not supported") << "\n";
+
+        // Load the shader early: its declared capabilities decide whether
+        // this GPU can run it at all.
+        auto shaderCode = loadShader(shaderPath);
+
+        ShaderCapabilities caps = inspectShader(shaderCode);
+
+        if (caps.float16 && !fp16Supported)
+        {
+            std::cout << "This shader requires FP16, which this GPU does not"
+                      << " support. Nothing to measure; skipping.\n";
+            vkDestroyInstance(instance, nullptr);
+            return 0;
+        }
+
+        if (caps.float64 && !fp64Supported)
+        {
+            std::cout << "This shader requires FP64, which this GPU does not"
+                      << " support. Nothing to measure; skipping.\n";
+            vkDestroyInstance(instance, nullptr);
+            return 0;
+        }
+
+        if (caps.bfloat16 && !bf16Supported)
+        {
+            std::cout << "This shader requires BF16, which this GPU does not"
+                      << " support. Nothing to measure; skipping.\n";
+            vkDestroyInstance(instance, nullptr);
+            return 0;
+        }
 
         // Find a compute queue that supports timestamps.
         uint32_t queueFamilyCount = 0;
@@ -212,7 +335,7 @@ int main(int argc, char** argv)
         uint32_t timestampBits =
             queueFamilies[queueFamily].timestampValidBits;
 
-        // Create logical device, with FP16 enabled when the device has it.
+        // Create logical device, with FP16/FP64 enabled when the device has them.
         float priority = 1.0f;
 
         VkDeviceQueueCreateInfo queueInfo{};
@@ -224,11 +347,15 @@ int main(int argc, char** argv)
         VkPhysicalDeviceShaderFloat16Int8Features enableFp16{};
         enableFp16.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
-        enableFp16.shaderFloat16 = VK_TRUE;
+        enableFp16.shaderFloat16 = fp16Supported ? VK_TRUE : VK_FALSE;
+
+        VkPhysicalDeviceFeatures enableCore{};
+        enableCore.shaderFloat64 = fp64Supported ? VK_TRUE : VK_FALSE;
 
         VkDeviceCreateInfo deviceInfo{};
         deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        deviceInfo.pNext = fp16Supported ? &enableFp16 : nullptr;
+        deviceInfo.pNext = &enableFp16;
+        deviceInfo.pEnabledFeatures = &enableCore;
         deviceInfo.queueCreateInfoCount = 1;
         deviceInfo.pQueueCreateInfos = &queueInfo;
 
@@ -310,9 +437,6 @@ int main(int argc, char** argv)
         check(vkCreatePipelineLayout(
                   device, &pipelineLayoutInfo, nullptr, &pipelineLayout),
               "vkCreatePipelineLayout");
-
-        // Load compiled compute shader.
-        auto shaderCode = loadShader(shaderPath);
 
         VkShaderModuleCreateInfo shaderInfo{};
         shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;

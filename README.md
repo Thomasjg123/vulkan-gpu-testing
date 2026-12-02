@@ -9,7 +9,12 @@ Small standalone programs plus compute shaders:
 | `fp16_packed.comp` | Optimized shader: packed `f16vec2` FMAs, 32 accumulators, inline-constant operands |
 | `fp32.comp` | GLSL compute shader: 8 independent `float` FMA chains per thread (FP32 baseline) |
 | `fp32_opt.comp` | Optimized FP32 shader: 32 `float` accumulators, unroll 8, inline-constant operands |
+| `fp64.comp` | GLSL compute shader: 8 independent `double` FMA chains per thread (FP64) |
+| `mem_copy.comp` | Memory shader: full buffer copy, 16-byte accesses, grid-strided |
+| `mem_read.comp` | Memory shader: full read, per-thread sum into a small result buffer |
+| `mem_write.comp` | Memory shader: full write, fills each element with its own index |
 | `fp16_benchmark.cpp` | Builds a compute pipeline, runs a shader, times it on the GPU, prints TFLOPS |
+| `mem_benchmark.cpp` | Same, for the memory shaders: reports GB/s instead of TFLOPS |
 | `tune.py` | Generates shader variants and sweeps accumulator/unroll/local-size combinations |
 | `rx6600xtOPT.md` | Optimization notes and measurements for the RX 6600 XT (Navi 23) |
 | `v620opt.md` | Optimization notes and measurements for the Radeon Pro V620 (Navi 21) |
@@ -142,11 +147,12 @@ for what it does on each card), compile it as well:
 glslc fp16_packed.comp -o fp16_packed.comp.spv
 ```
 
-For the FP32 shaders:
+For the FP32 and FP64 shaders:
 
 ```bash
 glslc fp32.comp -o fp32.comp.spv
 glslc fp32_opt.comp -o fp32_opt.comp.spv
+glslc fp64.comp -o fp64.comp.spv
 ```
 
 Expected result: no output, exit code 0. Confirm the file exists and is non-empty:
@@ -259,13 +265,15 @@ The program takes the GPU index as an argument. Use the index from `./gpu_detect
 ./fp16_benchmark 0
 ```
 
-Expected result: the selected GPU's name, `FP16 arithmetic: Supported`, and a
-TFLOPS number:
+Expected result: the selected GPU's name, the supported floating point
+widths, and a TFLOPS number:
 
 ```
 Selected GPU #0
 Name: AMD Radeon RX 6600 XT (RADV NAVI23)
 FP16 arithmetic: Supported
+FP64 arithmetic: Supported
+BF16 arithmetic: not supported
 
 ========== FMA BENCHMARK ==========
 GPU: AMD Radeon RX 6600 XT (RADV NAVI23)
@@ -303,13 +311,19 @@ sustained rate:
 ./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6
 ./fp16_benchmark 0 fp32.comp.spv 8 256 4096 4096 6
 ./fp16_benchmark 0 fp32_opt.comp.spv 32 256 4096 4096 6
+./fp16_benchmark 0 fp64.comp.spv 8 256 4096 4096 6
 ```
 
 `fmasPerIteration` must match what the shader does, otherwise the reported
-TFLOPS is wrong: 8 for `fp16.comp` and `fp32.comp` (8 scalar FMAs), 32 for
-`fp32_opt.comp` (32 `float` accumulators), 64 for `fp16_packed.comp`
-(32 `f16vec2` × 2 lanes). `localSize` must match `local_size_x` in the
-shader (256 for all of them).
+TFLOPS is wrong: 8 for `fp16.comp`, `fp32.comp` and `fp64.comp` (8 scalar
+FMAs), 32 for `fp32_opt.comp` (32 `float` accumulators), 64 for
+`fp16_packed.comp` (32 `f16vec2` × 2 lanes). `localSize` must match
+`local_size_x` in the shader (256 for all of them).
+
+On a GPU that lacks `shaderFloat16`, `shaderFloat64`, or
+`VK_KHR_shader_bfloat16`, the benchmark reads the shader's SPIR-V
+capabilities and exits 0 with a message instead of failing at pipeline
+creation — "unsupported" is a clean result, not an error.
 
 `repeats` submits that many dispatches back-to-back with a timestamp pair
 around each one. The first one warms the clock; the program prints every run
@@ -382,6 +396,125 @@ Sanity checks on the number:
 
 ---
 
+## Step 8 — Memory bandwidth (VRAM)
+
+The FMA benchmarks measure compute. This one measures how quickly data can be
+moved: device-local VRAM read, write, and copy throughput in GB/s, not FLOPs.
+It is the "memory bandwidth" row in `TESTING-TODO.md`.
+
+Same shape as the FMA benchmark: one program, one mode, one shader per test.
+Two device-local buffers of `bufferSizeMB` each are allocated (2 GB by
+default) and each shader touches every element exactly once:
+
+| Shader | Mode | What moves per dispatch |
+|---|---|---|
+| `mem_copy.comp` | `copy` | one full read + one full write (2 × buffer) |
+| `mem_read.comp` | `read` | one full read + one uint result store per thread |
+| `mem_write.comp` | `write` | one full write (buffer) |
+
+Each iteration moves 16 bytes (four `uint`s) and the threads stride by the
+**total thread count** (workgroups × local size), so access is fully
+coalesced and no element is touched twice. Using the local workgroup size as
+the stride instead is a real trap — threads from different workgroups then
+overwrite each other's elements and the number reported is nonsense. See
+`rx6600xtOPT.md` for how that looks.
+
+The read test cannot simply discard the data (the compiler would delete the
+loads), so each thread accumulates a sum and stores it — one uint per thread,
+negligible against a 2 GB read. The write test stores to a storage buffer,
+which is a side effect the compiler cannot remove, so no dummy read is
+needed.
+
+### Compile
+
+```bash
+glslc mem_copy.comp  -o mem_copy.comp.spv
+glslc mem_read.comp  -o mem_read.comp.spv
+glslc mem_write.comp -o mem_write.comp.spv
+
+g++ -O2 -std=c++17 mem_benchmark.cpp -lvulkan -o mem_benchmark
+```
+
+### Run
+
+```
+./mem_benchmark [gpuIndex] [shader.spv] [mode] [bufferSizeMB] [localSize]
+                [workgroupCount] [repeats]
+```
+
+Defaults: `0`, `mem_copy.comp.spv`, `copy`, `2048`, `256`, `4096`, `1`.
+`localSize` must match `local_size_x` in the shader (256 for all three).
+The program refuses a shader/mode pair that does not match: the shader file
+name must contain the mode (`mem_copy.comp.spv`, `mem_read.comp.spv`,
+`mem_write.comp.spv`), and the bindings the shader declares must match the
+mode exactly (copy and read: `0,1`; write: `1`). The binding check alone
+cannot tell `mem_copy` from `mem_read` (both declare `0,1`), which is why the
+name is checked too — without it, the copy shader run in `read` mode reports
+~half the real bus rate and the read shader in `copy` mode reports ~double
+it (above the datasheet peak, which is how you would spot it today). A wrong
+pairing is an error message, not a wrong number. As with the FMA benchmark, use `repeats = 6` to warm the
+memory clock; a single cold dispatch under-reports:
+
+```bash
+./mem_benchmark 0 mem_copy.comp.spv copy 2048 256 4096 6
+./mem_benchmark 0 mem_read.comp.spv read 2048 256 4096 6
+./mem_benchmark 0 mem_write.comp.spv write 2048 256 4096 6
+```
+
+Expected output (excerpt):
+
+```
+========== MEMORY BENCHMARK ==========
+GPU: AMD Radeon RX 6600 XT (RADV NAVI23)
+Shader: mem_copy.comp.spv
+Mode: copy
+Buffer size: 2048 MB x 2 (device local)
+Local size: 256
+Workgroups: 4096
+Invocations: 1048576
+Bytes moved/dispatch: 4294967296 (read 2147483648 + write 2147483648)
+Runs: 6
+  run 1: 21.632 ms  198.548 GB/s
+  run 2: 21.071 ms  203.830 GB/s
+  ...
+  run 6: 19.954 ms  215.240 GB/s
+Elapsed GPU time: 19.954 ms (best of 6)
+Bandwidth: 215.240 GB/s
+Best / median / mean: 215.240 / 204.568 / 205.218 GB/s
+========================================
+```
+
+`Bandwidth` counts read + write bytes. A copy at 256 GB/s moves 256 GB of
+raw data; the bus carries that as 128 GB read + 128 GB write.
+
+### Measured on this machine (RX 6600 XT, 2 GB buffers, 6 repeats)
+
+The RX 6600 XT is 128-bit GDDR6 at 16 Gbps: `16 Gbps / 8 × 128 bit =
+256 GB/s` peak.
+
+| Mode | Best | Median | vs 256 GB/s |
+|---|---|---|---|
+| `read` | 258.0 | 252.5 | ~100% |
+| `write` | 218.7 | 207.8 | 85% |
+| `copy` | 215.2 | 204.6 | 84% |
+
+A read at the datasheet peak is the number to trust as "the bus". A copy is
+simultaneous read + write on the same bus and normally lands in the 80–90%
+range; write-only sits between the two.
+
+### Sanity checks
+
+- The run needs `2 × bufferSizeMB` of device-local VRAM. The program sums
+  the device-local heaps and fails with a message if the buffers do not fit
+  (this card has 7.98 GB: 2048 MB × 2 fits, 4096 MB × 2 does not).
+- llvmpipe (software): single-digit GB/s, many times slower than any real
+  GPU. Same rule as the FMA sanity check — a 2–3 order-of-magnitude gap from
+  the CPU entry is the signal that you hit the GPU.
+- Mode/shader mismatch and a buffer that does not fit are clean error
+  messages, not wrong numbers.
+
+---
+
 ## Troubleshooting
 
 Find your symptom and check that one thing.
@@ -411,10 +544,12 @@ one containing the `.spv`. Check with `ls fp16.comp.spv`.
 You passed an index that `./gpu_detect` did not list, or you passed none and hit
 the default of `3`. Use an index from Step 5.
 
-**`This GPU does not support shader FP16`**
-The device is real but lacks `shaderFloat16`. Try another index (e.g. the
-discrete GPU instead of the integrated one). Software renderers usually report
-support, so this is more likely an old or limited driver.
+**`This shader requires FP16/FP64/BF16, which this GPU does not support`**
+Exit code 0, not an error: the benchmark read the shader's SPIR-V
+capabilities and found a floating point width the device lacks (no
+`shaderFloat16`, `shaderFloat64`, or `VK_KHR_shader_bfloat16`).
+"Unsupported" is a valid measurement result for that metric on this GPU. To
+measure it, use another GPU index or machine; there is nothing to fix here.
 
 **`No timestamp-capable compute queue found`**
 Rare, but some drivers do not expose timestamps on compute queues. There is no
@@ -475,10 +610,15 @@ glslc fp16.comp -o fp16.comp.spv
 glslc fp16_packed.comp -o fp16_packed.comp.spv
 glslc fp32.comp -o fp32.comp.spv
 glslc fp32_opt.comp -o fp32_opt.comp.spv
+glslc fp64.comp -o fp64.comp.spv
+glslc mem_copy.comp -o mem_copy.comp.spv
+glslc mem_read.comp -o mem_read.comp.spv
+glslc mem_write.comp -o mem_write.comp.spv
 
 # 3. programs
 g++ -O2 -std=c++17 gpu_detect.cpp -lvulkan -o gpu_detect
 g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
+g++ -O2 -std=c++17 mem_benchmark.cpp -lvulkan -o mem_benchmark
 
 # 4. list devices, then benchmark the one you want
 ./gpu_detect
@@ -486,6 +626,12 @@ g++ -O2 -std=c++17 fp16_benchmark.cpp -lvulkan -o fp16_benchmark
 ./fp16_benchmark 0 fp16_packed.comp.spv 64 256 4096 4096 6  # FP16 packed (~21.9 TFLOPS)
 ./fp16_benchmark 0 fp32.comp.spv 8 256 4096 4096 6          # FP32 baseline (~7.6 TFLOPS)
 ./fp16_benchmark 0 fp32_opt.comp.spv 32 256 4096 4096 6     # FP32 high-ILP (~10.7 TFLOPS)
+./fp16_benchmark 0 fp64.comp.spv 8 256 4096 4096 6          # FP64 (~0.66 TFLOPS, 1/16 rate)
+
+# 5. memory bandwidth
+./mem_benchmark 0 mem_copy.comp.spv copy 2048 256 4096 6    # (~215 GB/s)
+./mem_benchmark 0 mem_read.comp.spv read 2048 256 4096 6    # (~258 GB/s)
+./mem_benchmark 0 mem_write.comp.spv write 2048 256 4096 6  # (~219 GB/s)
 ```
 
 The trailing `6` is `repeats`: back-to-back dispatches with the best one
